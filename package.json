@@ -1,6 +1,6 @@
 {
 	"name": "note-check",
-	"version": "1.0.4",
+	"version": "1.0.5",
 	"description": "Review notes for technical errors with Claude in an Obsidian sidebar pane",
 	"main": "main.js",
 	"scripts": {
@@ -30,7 +30,7 @@
 		"eslint": "^10.5.0",
 		"eslint-config-prettier": "^10.1.8",
 		"eslint-plugin-obsidianmd": "^0.6.0",
-		"obsidian": "latest",
+		"obsidian": "1.14.4",
 		"prettier": "^3.10.1",
 		"typescript": "^6.0.3",
 		"typescript-eslint": "^8.61.0",

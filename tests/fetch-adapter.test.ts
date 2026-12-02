@@ -55,3 +55,41 @@ describe('makeRequestFetch', () => {
 		expect(new TextDecoder().decode(calls[0].body as ArrayBuffer)).toBe('hi');
 	});
 });
+
+describe('makeRequestFetch abort', () => {
+	function hangingRequest() {
+		const calls: RequestLikeParam[] = [];
+		const fn = (p: RequestLikeParam) => {
+			calls.push(p);
+			return new Promise<never>(() => {});
+		};
+		return { fn, calls };
+	}
+
+	it('rejects with an AbortError when the signal fires mid-request', async () => {
+		const { fn, calls } = hangingRequest();
+		const ctrl = new AbortController();
+		const pending = makeRequestFetch(fn)('https://example.test', { signal: ctrl.signal });
+		await Promise.resolve();
+		ctrl.abort();
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+		expect(calls).toHaveLength(1);
+	});
+
+	it('rejects before calling requestUrl when the signal is already aborted', async () => {
+		const { fn, calls } = hangingRequest();
+		const ctrl = new AbortController();
+		ctrl.abort();
+		await expect(
+			makeRequestFetch(fn)('https://example.test', { signal: ctrl.signal }),
+		).rejects.toMatchObject({ name: 'AbortError' });
+		expect(calls).toHaveLength(0);
+	});
+
+	it('resolves normally when the signal never fires', async () => {
+		const { fn } = fakeRequest(200, 'ok');
+		const ctrl = new AbortController();
+		const res = await makeRequestFetch(fn)('https://example.test', { signal: ctrl.signal });
+		expect(await res.text()).toBe('ok');
+	});
+});

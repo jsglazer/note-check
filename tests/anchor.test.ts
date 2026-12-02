@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { locateQuote } from '../src/core/anchor';
+import { collapsedNote, locateQuote, quoteLocator } from '../src/core/anchor';
 import { applyPlan, planEdits } from '../src/core/edits';
 
 describe('locateQuote', () => {
@@ -49,5 +49,23 @@ describe('locateQuote', () => {
 				'a much longer intro line'.length - 'intro'.length,
 			);
 		}
+	});
+});
+
+describe('anchor caching', () => {
+	it('quoteLocator matches locateQuote and memoises', () => {
+		const text = 'alpha  beta\ngamma alpha';
+		const loc = quoteLocator(text);
+		for (const q of ['alpha beta', 'gamma', 'alpha', 'missing']) {
+			expect(loc(q)).toEqual(locateQuote(text, q));
+		}
+		expect(loc('gamma')).toBe(loc('gamma'));
+	});
+
+	it('collapsedNote reuses the result for the same text only', () => {
+		const a = collapsedNote('x  y');
+		expect(collapsedNote('x  y')).toBe(a);
+		expect(collapsedNote('x y')).not.toBe(a);
+		expect(collapsedNote('x y').text).toBe('x y');
 	});
 });

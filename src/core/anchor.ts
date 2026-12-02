@@ -53,6 +53,19 @@ export function collapseWhitespace(src: string): Collapsed {
 	return { text, origStart, origEnd };
 }
 
+/** One-entry cache: a render looks up many quotes in the same note text. */
+let cachedSrc: string | null = null;
+let cachedCollapsed: Collapsed | null = null;
+
+/** collapseWhitespace(text), reusing the last result when the text is unchanged. */
+export function collapsedNote(text: string): Collapsed {
+	if (cachedCollapsed === null || cachedSrc !== text) {
+		cachedCollapsed = collapseWhitespace(text);
+		cachedSrc = text;
+	}
+	return cachedCollapsed;
+}
+
 /**
  * Locate `quote` in `text`. Exact matching first; if there is no exact match, a
  * whitespace-collapsed match is accepted only when it is unique.
@@ -71,7 +84,7 @@ export function locateQuote(text: string, quote: string): AnchorResult {
 
 	const needle = collapseWhitespace(quote).text.trim();
 	if (needle.length === 0) return { status: 'none' };
-	const hay = collapseWhitespace(text);
+	const hay = collapsedNote(text);
 	const hits = findAll(hay.text, needle);
 	if (hits.length === 0) return { status: 'none' };
 	if (hits.length > 1) return { status: 'multiple', count: hits.length };
@@ -79,4 +92,17 @@ export function locateQuote(text: string, quote: string): AnchorResult {
 	const from = hay.origStart[k];
 	const to = hay.origEnd[k + needle.length - 1];
 	return { status: 'unique', range: { from, to }, fuzzy: true };
+}
+
+/** Memoised locateQuote for one fixed text, for use within a single render. */
+export function quoteLocator(text: string): (quote: string) => AnchorResult {
+	const memo = new Map<string, AnchorResult>();
+	return (quote) => {
+		let r = memo.get(quote);
+		if (!r) {
+			r = locateQuote(text, quote);
+			memo.set(quote, r);
+		}
+		return r;
+	};
 }

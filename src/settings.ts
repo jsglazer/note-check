@@ -1,7 +1,8 @@
 import { App, PluginSettingTab, SecretComponent, Setting } from 'obsidian';
+import { DEFAULT_MODEL, listedModels, type Effort } from './core/models';
 import type NoteCheckPlugin from './main';
 
-export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type { Effort };
 
 export interface NoteCheckSettings {
 	/** Name of the secret in Obsidian's SecretStorage that holds the API key (never the key itself). */
@@ -19,20 +20,13 @@ export interface NoteCheckSettings {
 
 export const DEFAULT_SETTINGS: NoteCheckSettings = {
 	apiKeySecret: 'anthropic-api-key',
-	model: 'claude-opus-5-5',
+	model: DEFAULT_MODEL,
 	effort: 'high',
 	rulesPath: 'Classes/Note Review Rules.md',
 	autoRecheck: false,
 	autoStamp: false,
 	autoScroll: true,
 	ignored: {},
-};
-
-const MODELS: Record<string, string> = {
-	'claude-opus-5-5': 'Claude Opus 5.5 (default)',
-	'claude-sonnet-5-5': 'Claude Sonnet 5.5',
-	'claude-fable-5-1': 'Claude Fable 5.1',
-	'claude-haiku-5-5': 'Claude Haiku 5.5',
 };
 
 const EFFORTS: Record<Effort, string> = {
@@ -72,8 +66,9 @@ export class NoteCheckSettingTab extends PluginSettingTab {
 			.setName('Model')
 			.setDesc('Claude model used for reviews and follow-up questions.')
 			.addDropdown((d) => {
-				for (const [id, label] of Object.entries(MODELS)) d.addOption(id, label);
-				if (!(s.model in MODELS)) d.addOption(s.model, s.model);
+				const models = listedModels();
+				for (const [id, label] of Object.entries(models)) d.addOption(id, label);
+				if (!(s.model in models)) d.addOption(s.model, s.model);
 				d.setValue(s.model).onChange(async (value) => {
 					s.model = value;
 					await this.plugin.saveSettings();
@@ -131,7 +126,6 @@ export class NoteCheckSettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName('Stamp automatically')
 			.setDesc(
-				// eslint-disable-next-line obsidianmd/ui/sentence-case -- ClaudeCheck is the literal frontmatter field name
 				'Write the ClaudeCheck timestamp as soon as the note passes, without pressing the stamp button.',
 			)
 			.addToggle((t) =>

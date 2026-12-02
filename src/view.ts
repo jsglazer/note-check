@@ -5,77 +5,21 @@ import {
 	MarkdownRenderer,
 	MarkdownView,
 	Notice,
-	TFile,
 	type Editor,
 	type WorkspaceLeaf,
 } from 'obsidian';
-import { callClaude } from './claude';
 import { setReviewHighlight } from './cm-highlight';
-import { locateQuote } from './core/anchor';
-import { planEdits, planJeLine, type EditGroup, type ResolvedEdit } from './core/edits';
+import { quoteLocator, locateQuote } from './core/anchor';
+import type { EditorPort, ItemState, NoteReview } from './core/controller';
+import type { ResolvedEdit } from './core/edits';
+import { movedPath } from './core/path-state';
 import { lineBelow, mathBalanced, previewEdit } from './core/preview';
-import {
-	buildAskMessage,
-	buildReviewMessage,
-	buildRevisionMessage,
-	buildSystemPrompt,
-	DEFAULT_RULES,
-	type HandledItem,
-} from './core/prompt';
-import {
-	countOpen,
-	fingerprint,
-	formatStamp,
-	passes,
-	sortByPosition,
-	type ItemStatus,
-} from './core/review-state';
-import { parseReview, parseRevision, REVIEW_SCHEMA, REVISION_SCHEMA } from './core/schema';
-import type { Finding, ProposedEdit, ReviewMode, ReviewResult, Typo } from './core/types';
+import { countOpen, sortByPosition, type ItemStatus } from './core/review-state';
+import { safeMarkdown } from './core/sanitize';
+import type { Finding, ProposedEdit, ReviewMode, Typo } from './core/types';
 import type NoteCheckPlugin from './main';
 
 export const VIEW_TYPE_NOTE_CHECK = 'note-check-view';
-
-interface ThreadEntry {
-	role: 'user' | 'claude';
-	text: string;
-}
-
-interface ItemState {
-	status: ItemStatus;
-	checked: boolean;
-	/** Edits from "Apply my version", replacing the model's original edits. */
-	customEdits: ProposedEdit[] | null;
-	message: string | null;
-	thread: ThreadEntry[];
-	draft: string;
-	busy: boolean;
-}
-
-/** Review state for one note, kept for the session so the pane survives note switches. */
-export interface NoteReview {
-	path: string;
-	mode: ReviewMode;
-	result: ReviewResult | null;
-	items: Map<string, ItemState>;
-	error: string | null;
-	busy: boolean;
-	usage: string[];
-	usedDefaultRules: boolean;
-	stamped: string | null;
-}
-
-function newItem(checked: boolean): ItemState {
-	return {
-		status: 'open',
-		checked,
-		customEdits: null,
-		message: null,
-		thread: [],
-		draft: '',
-		busy: false,
-	};
-}
 
 export class NoteCheckView extends ItemView {
 	private path: string | null = null;
@@ -118,19 +62,8 @@ export class NoteCheckView extends ItemView {
 		this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.followActive()));
 		this.registerEvent(
 			this.app.workspace.on('editor-change', (_editor, info) => {
-				if (info.file?.path === this.path) this.rerenderSoon();
-			}),
-		);
-		this.registerEvent(
-			this.app.vault.on('rename', (file, oldPath) => {
-				const review = this.plugin.reviews.get(oldPath);
-				if (review) {
-					this.plugin.reviews.delete(oldPath);
-					review.path = file.path;
-					this.plugin.reviews.set(file.path, review);
-				}
-				if (this.path === oldPath) this.path = file.path;
-				this.render();
+				// Only cards need re-anchoring; with no result there is nothing to refresh.
+				if (info.file?.path === this.path && this.review()?.result) this.rerenderSoon();
 			}),
 		);
 		// Pointer leaving the panel clears the yellow highlight in the note.
@@ -142,6 +75,8 @@ export class NoteCheckView extends ItemView {
 	}
 
 	async onClose(): Promise<void> {
+		// Nobody is left to see in-flight answers: abandon them.
+		this.plugin.controller.cancelAll();
 		this.rerenderSoon.cancel();
 		this.syncSoon.cancel();
 		this.highlight(null);
@@ -165,154 +100,49 @@ export class NoteCheckView extends ItemView {
 	/** Called by the command: review the given note now. */
 	async startReview(path: string): Promise<void> {
 		this.path = path;
-		const existing = this.plugin.reviews.get(path);
-		await this.runReview(existing?.result ? 'recheck' : 'check');
+		const existing = this.plugin.controller.get(path);
+		await this.plugin.controller.runReview(path, existing?.result ? 'recheck' : 'check');
+	}
+
+	/** The plugin saw a rename: follow the note if it (or its folder) moved. */
+	pathRenamed(oldPath: string, newPath: string): void {
+		const moved = this.path ? movedPath(this.path, oldPath, newPath) : null;
+		if (moved) this.path = moved;
+		this.render();
+	}
+
+	/** The plugin saw a delete: drop the note if it (or its folder) went. */
+	pathDeleted(path: string): void {
+		if (this.path && movedPath(this.path, path, path) !== null) {
+			this.highlight(null);
+			this.path = null;
+		}
+		this.render();
 	}
 
 	// ---- note access -------------------------------------------------------
 
-	private file(): TFile | null {
-		if (!this.path) return null;
-		const f = this.app.vault.getAbstractFileByPath(this.path);
-		return f instanceof TFile ? f : null;
-	}
-
 	private markdownView(): MarkdownView | null {
-		for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
-			const v = leaf.view;
-			if (v instanceof MarkdownView && v.file?.path === this.path) return v;
-		}
-		return null;
+		return this.plugin.markdownViewFor(this.path);
 	}
 
 	private editor(): Editor | null {
 		return this.markdownView()?.editor ?? null;
 	}
 
-	/** Live editor text when the note is open, else the file on disk. */
-	private async noteText(): Promise<string | null> {
-		const ed = this.editor();
-		if (ed) return ed.getValue();
-		const f = this.file();
-		return f ? this.app.vault.read(f) : null;
-	}
-
-	private async rulesText(review: NoteReview): Promise<string> {
-		const f = this.app.vault.getAbstractFileByPath(this.plugin.settings.rulesPath);
-		if (f instanceof TFile) {
-			review.usedDefaultRules = false;
-			return this.app.vault.cachedRead(f);
-		}
-		review.usedDefaultRules = true;
-		return DEFAULT_RULES;
-	}
-
-	private apiKey(): string | null {
-		const id = this.plugin.settings.apiKeySecret;
-		if (!id) return null;
-		return this.app.secretStorage.getSecret(id);
-	}
-
 	private review(): NoteReview | null {
-		return this.path ? (this.plugin.reviews.get(this.path) ?? null) : null;
+		return this.plugin.controller.get(this.path);
 	}
 
-	private ensureReview(path: string): NoteReview {
-		let r = this.plugin.reviews.get(path);
-		if (!r) {
-			r = {
-				path,
-				mode: 'check',
-				result: null,
-				items: new Map(),
-				error: null,
-				busy: false,
-				usage: [],
-				usedDefaultRules: false,
-				stamped: null,
-			};
-			this.plugin.reviews.set(path, r);
-		}
-		return r;
-	}
+	// ---- actions (state changes live in ReviewController) ------------------
 
-	// ---- actions -----------------------------------------------------------
-
-	private handledItems(review: NoteReview): HandledItem[] {
-		const out: HandledItem[] = [];
-		const seen = new Set<string>();
-		const add = (quote: string, status: HandledItem['status']): void => {
-			const fp = fingerprint(quote);
-			if (seen.has(fp)) return;
-			seen.add(fp);
-			out.push({ quote, status });
+	private editorPort(): EditorPort | null {
+		const editor = this.editor();
+		if (!editor) return null;
+		return {
+			getValue: () => editor.getValue(),
+			apply: (edits) => this.applyToEditor(editor, edits),
 		};
-		const result = review.result;
-		if (result) {
-			for (const item of [...result.findings, ...result.typos]) {
-				const st = review.items.get(item.id)?.status;
-				if (st === 'ignored') add(item.quote, 'ignored');
-				else if (st === 'applied') add(item.quote, 'fixed');
-			}
-		}
-		for (const fp of this.plugin.settings.ignored[review.path] ?? []) add(fp, 'ignored');
-		return out;
-	}
-
-	async runReview(mode: ReviewMode): Promise<void> {
-		if (!this.path) return;
-		const review = this.ensureReview(this.path);
-		if (review.busy) return;
-		const key = this.apiKey();
-		if (!key) {
-			review.error = 'No API key found. Set the Anthropic API key secret in the plugin settings.';
-			this.render();
-			return;
-		}
-		const text = await this.noteText();
-		if (text === null) {
-			review.error = 'The note could not be read.';
-			this.render();
-			return;
-		}
-		review.mode = mode;
-		review.busy = true;
-		review.error = null;
-		this.render();
-		try {
-			const rules = await this.rulesText(review);
-			const res = await callClaude({
-				apiKey: key,
-				model: this.plugin.settings.model,
-				effort: this.plugin.settings.effort,
-				system: buildSystemPrompt(rules),
-				user: buildReviewMessage(text, mode, this.handledItems(review)),
-				schema: REVIEW_SCHEMA,
-			});
-			review.usage.push(`Review: ${res.usage}`);
-			const parsed = parseReview(res.text);
-			if (!parsed.ok) throw new Error(`Claude's answer could not be read: ${parsed.error}`);
-			const ignored = new Set(this.plugin.settings.ignored[review.path] ?? []);
-			review.result = parsed.value;
-			review.items = new Map();
-			review.stamped = null;
-			for (const f of parsed.value.findings) {
-				const item = newItem(false);
-				if (ignored.has(fingerprint(f.quote))) item.status = 'ignored';
-				review.items.set(f.id, item);
-			}
-			for (const t of parsed.value.typos) review.items.set(t.id, newItem(true));
-		} catch (e) {
-			review.error = e instanceof Error ? e.message : String(e);
-		} finally {
-			review.busy = false;
-		}
-		this.render();
-		await this.maybeAutoStamp(review);
-	}
-
-	private groupFor(item: Finding | Typo, state: ItemState): EditGroup {
-		return { id: item.id, edits: state.customEdits ?? item.edits };
 	}
 
 	private applyToEditor(editor: Editor, edits: ResolvedEdit[]): void {
@@ -326,167 +156,24 @@ export class NoteCheckView extends ItemView {
 		});
 	}
 
-	async applySelected(): Promise<void> {
-		const review = this.review();
-		if (!review?.result) return;
-		const editor = this.editor();
-		if (!editor) {
-			new Notice('Open the note in an editor to apply fixes.');
-			return;
-		}
-		const groups: EditGroup[] = [];
-		for (const item of [...review.result.typos, ...review.result.findings]) {
-			const st = review.items.get(item.id);
-			if (st && st.status === 'open' && st.checked) groups.push(this.groupFor(item, st));
-		}
-		if (groups.length === 0) {
-			new Notice('Nothing is ticked.');
-			return;
-		}
-		const plan = planEdits(editor.getValue(), groups);
-		this.applyToEditor(editor, plan.edits);
-		for (const id of plan.appliedGroups) {
-			const st = review.items.get(id);
-			if (st) {
-				st.status = 'applied';
-				st.checked = false;
-				st.message = null;
-			}
-		}
-		for (const r of plan.rejected) {
-			const st = review.items.get(r.groupId);
-			if (st) {
-				st.checked = false;
-				st.message = `Not applied: ${r.reason}`;
-			}
-		}
-		new Notice(
-			`Applied ${plan.appliedGroups.length} fix${plan.appliedGroups.length === 1 ? '' : 'es'}` +
-				(plan.rejected.length ? `, ${plan.rejected.length} not applied` : '') +
-				'.',
-		);
-		this.render();
-		if (this.plugin.settings.autoRecheck && plan.appliedGroups.length > 0) {
-			await this.runReview('recheck');
-		} else {
-			await this.maybeAutoStamp(review);
-		}
+	private runReview(mode: ReviewMode): void {
+		if (this.path) void this.plugin.controller.runReview(this.path, mode);
 	}
 
-	private async ignore(item: Finding | Typo): Promise<void> {
-		const review = this.review();
-		const st = review?.items.get(item.id);
-		if (!review || !st) return;
-		st.status = 'ignored';
-		st.checked = false;
-		const list = this.plugin.settings.ignored[review.path] ?? [];
-		const fp = fingerprint(item.quote);
-		if (!list.includes(fp)) list.push(fp);
-		this.plugin.settings.ignored[review.path] = list;
-		await this.plugin.saveSettings();
-		this.render();
-		await this.maybeAutoStamp(review);
+	private applySelected(): void {
+		if (this.path) void this.plugin.controller.applySelected(this.path, this.editorPort());
 	}
 
-	private async makeJeLine(item: Finding): Promise<void> {
-		const editor = this.editor();
-		const st = this.review()?.items.get(item.id);
-		if (!editor || !st) {
-			new Notice('Open the note in an editor first.');
-			return;
-		}
-		const plan = planJeLine(editor.getValue(), item.quote);
-		if (!plan.ok) {
-			st.message = plan.reason;
-			this.render();
-			return;
-		}
-		this.applyToEditor(editor, [plan.edit]);
-		await this.ignore(item);
+	private ignore(item: Finding | Typo): void {
+		if (this.path) void this.plugin.controller.ignore(this.path, item);
 	}
 
-	private async ask(item: Finding, kind: 'ask' | 'revise'): Promise<void> {
-		const review = this.review();
-		const st = review?.items.get(item.id);
-		if (!review || !st || st.busy) return;
-		const draft = st.draft.trim();
-		if (!draft) {
-			new Notice(kind === 'ask' ? 'Type a question first.' : 'Describe your change first.');
-			return;
-		}
-		const key = this.apiKey();
-		const text = await this.noteText();
-		if (!key || text === null) {
-			st.message = key ? 'The note could not be read.' : 'No API key found.';
-			this.render();
-			return;
-		}
-		st.busy = true;
-		st.message = null;
-		st.thread.push({ role: 'user', text: draft });
-		st.draft = '';
-		this.render();
-		try {
-			const rules = await this.rulesText(review);
-			const res = await callClaude({
-				apiKey: key,
-				model: this.plugin.settings.model,
-				effort: this.plugin.settings.effort,
-				system: buildSystemPrompt(rules),
-				user:
-					kind === 'ask'
-						? buildAskMessage(text, item, draft)
-						: buildRevisionMessage(text, item, draft),
-				schema: kind === 'ask' ? null : REVISION_SCHEMA,
-			});
-			review.usage.push(`${kind === 'ask' ? 'Ask' : 'Revise'}: ${res.usage}`);
-			if (kind === 'ask') {
-				st.thread.push({ role: 'claude', text: res.text });
-			} else {
-				const parsed = parseRevision(res.text);
-				if (!parsed.ok) throw new Error(`Claude's answer could not be read: ${parsed.error}`);
-				st.customEdits = parsed.value.edits;
-				st.checked = parsed.value.edits.length > 0;
-				const summary = parsed.value.edits.length
-					? 'Proposed edits for your version are shown above and ticked. Press **Apply selected** to apply them.'
-					: 'No edit could be made from that instruction.';
-				st.thread.push({
-					role: 'claude',
-					text: [summary, parsed.value.note].filter(Boolean).join('\n\n'),
-				});
-			}
-		} catch (e) {
-			st.message = e instanceof Error ? e.message : String(e);
-		} finally {
-			st.busy = false;
-		}
-		this.render();
+	private makeJeLine(item: Finding): void {
+		if (this.path) void this.plugin.controller.makeJeLine(this.path, item, this.editorPort());
 	}
 
-	private canStamp(review: NoteReview): boolean {
-		if (!review.result || review.busy) return false;
-		const status = (id: string): ItemStatus => review.items.get(id)?.status ?? 'open';
-		return passes(review.mode, countOpen(review.result.findings, review.result.typos, status));
-	}
-
-	private async maybeAutoStamp(review: NoteReview): Promise<void> {
-		if (this.plugin.settings.autoStamp && !review.stamped && this.canStamp(review))
-			await this.stamp(review);
-	}
-
-	private async stamp(review: NoteReview): Promise<void> {
-		const f = this.app.vault.getAbstractFileByPath(review.path);
-		if (!(f instanceof TFile)) return;
-		// Flush unsaved editor changes so the frontmatter write can't race them.
-		const mv = this.markdownView();
-		if (mv) await mv.save();
-		const value = formatStamp(new Date());
-		await this.app.fileManager.processFrontMatter(f, (fm: Record<string, unknown>) => {
-			fm.ClaudeCheck = value;
-		});
-		review.stamped = value;
-		new Notice(`ClaudeCheck stamped: ${value}`);
-		this.render();
+	private ask(item: Finding, kind: 'ask' | 'revise'): void {
+		if (this.path) void this.plugin.controller.ask(this.path, item, kind);
 	}
 
 	private jumpTo(quote: string): void {
@@ -559,7 +246,14 @@ export class NoteCheckView extends ItemView {
 	private md(el: HTMLElement, markdown: string): void {
 		if (!this.renderScope) return;
 		this.pending.push(
-			MarkdownRenderer.render(this.app, markdown, el, this.path ?? '', this.renderScope),
+			// Model-authored text: no remote images or transclusions (see core/sanitize).
+			MarkdownRenderer.render(
+				this.app,
+				safeMarkdown(markdown),
+				el,
+				this.path ?? '',
+				this.renderScope,
+			),
 		);
 	}
 
@@ -618,7 +312,13 @@ export class NoteCheckView extends ItemView {
 			text: review?.busy ? 'Reviewing…' : review?.result ? 'Run again' : 'Review',
 		});
 		runBtn.disabled = review?.busy ?? false;
-		runBtn.addEventListener('click', () => void this.runReview(modeSel.value as ReviewMode));
+		runBtn.addEventListener('click', () => this.runReview(modeSel.value as ReviewMode));
+		if (review?.busy) {
+			const cancelBtn = controls.createEl('button', { text: 'Cancel' });
+			cancelBtn.addEventListener('click', () => {
+				if (this.path) this.plugin.controller.cancel(this.path);
+			});
+		}
 
 		if (!review) {
 			root.createDiv({ cls: 'note-check-empty', text: 'Not reviewed yet in this session.' });
@@ -644,14 +344,13 @@ export class NoteCheckView extends ItemView {
 		summary.createSpan({ cls: 'note-check-badge sev-low', text: `${open.low} low` });
 		summary.createSpan({ cls: 'note-check-badge sev-typo', text: `${open.typos} typos` });
 
-		const pass = this.canStamp(review);
+		const pass = this.plugin.controller.canStamp(review);
 		const stampRow = root.createDiv({ cls: 'note-check-stamp' });
 		if (review.stamped) {
 			stampRow.setText(`Stamped ClaudeCheck: ${review.stamped}`);
 		} else if (pass) {
-			// eslint-disable-next-line obsidianmd/ui/sentence-case -- ClaudeCheck and JE: are literal names used in the notes
 			const b = stampRow.createEl('button', { cls: 'mod-cta', text: 'Stamp ClaudeCheck' });
-			b.addEventListener('click', () => void this.stamp(review));
+			b.addEventListener('click', () => void this.plugin.controller.stamp(review));
 		} else {
 			stampRow.setText(
 				review.mode === 'recheck'
@@ -662,14 +361,16 @@ export class NoteCheckView extends ItemView {
 
 		const text = this.editor()?.getValue() ?? null;
 		this.liveText = text;
+		// One lookup per quote per render (sorting and the anchor tag both need it).
+		const locate = text === null ? null : quoteLocator(text);
 		const position = (quote: string): number | null => {
-			if (text === null) return null;
-			const loc = locateQuote(text, quote);
+			if (locate === null) return null;
+			const loc = locate(quote);
 			return loc.status === 'unique' ? loc.range.from : null;
 		};
 		const anchorNote = (quote: string): string | null => {
-			if (text === null) return null;
-			const loc = locateQuote(text, quote);
+			if (locate === null) return null;
+			const loc = locate(quote);
 			if (loc.status === 'none') return 'changed — recheck';
 			if (loc.status === 'multiple') return 'ambiguous';
 			return null;
@@ -708,7 +409,7 @@ export class NoteCheckView extends ItemView {
 		const apply = footer.createEl('button', { cls: 'mod-cta' });
 		this.applyBtn = apply;
 		this.updateApplyButton();
-		apply.addEventListener('click', () => void this.applySelected());
+		apply.addEventListener('click', () => this.applySelected());
 		if (review.usage.length) {
 			const u = footer.createEl('details', { cls: 'note-check-usage' });
 			u.createEl('summary', { text: `Token use: ${review.usage[review.usage.length - 1]}` });
@@ -721,10 +422,7 @@ export class NoteCheckView extends ItemView {
 		const review = this.review();
 		const btn = this.applyBtn;
 		if (!btn || !review?.result) return;
-		const ticked = [...review.result.findings, ...review.result.typos].filter((x) => {
-			const st = review.items.get(x.id);
-			return st?.status === 'open' && st.checked;
-		}).length;
+		const ticked = this.plugin.controller.tickedCount(review);
 		btn.setText(`Apply selected (${ticked})`);
 		btn.disabled = ticked === 0 || review.busy;
 	}
@@ -823,10 +521,9 @@ export class NoteCheckView extends ItemView {
 			edits.length > 0 && !st.busy,
 		);
 		const ignoreBtn = actions.createEl('button', { text: 'Ignore' });
-		ignoreBtn.addEventListener('click', () => void this.ignore(f));
-		// eslint-disable-next-line obsidianmd/ui/sentence-case -- ClaudeCheck and JE: are literal names used in the notes
+		ignoreBtn.addEventListener('click', () => this.ignore(f));
 		const jeBtn = actions.createEl('button', { text: 'Make JE: line' });
-		jeBtn.addEventListener('click', () => void this.makeJeLine(f));
+		jeBtn.addEventListener('click', () => this.makeJeLine(f));
 
 		for (const entry of st.thread) {
 			const bubble = card.createDiv({ cls: `note-check-msg note-check-msg-${entry.role}` });
@@ -846,10 +543,16 @@ export class NoteCheckView extends ItemView {
 		const row = card.createDiv({ cls: 'note-check-actions' });
 		const askBtn = row.createEl('button', { text: st.busy ? 'Working…' : 'Ask' });
 		askBtn.disabled = st.busy;
-		askBtn.addEventListener('click', () => void this.ask(f, 'ask'));
+		askBtn.addEventListener('click', () => this.ask(f, 'ask'));
 		const reviseBtn = row.createEl('button', { text: 'Apply my version' });
 		reviseBtn.disabled = st.busy;
-		reviseBtn.addEventListener('click', () => void this.ask(f, 'revise'));
+		reviseBtn.addEventListener('click', () => this.ask(f, 'revise'));
+		if (st.busy) {
+			const cancelBtn = row.createEl('button', { text: 'Cancel' });
+			cancelBtn.addEventListener('click', () => {
+				if (this.path) this.plugin.controller.cancelItem(this.path, f.id);
+			});
+		}
 
 		if (st.message) card.createDiv({ cls: 'note-check-error', text: st.message });
 	}
