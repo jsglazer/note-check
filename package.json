@@ -1,6 +1,6 @@
 {
 	"name": "note-check",
-	"version": "1.0.5",
+	"version": "1.0.6",
 	"description": "Review notes for technical errors with Claude in an Obsidian sidebar pane",
 	"main": "main.js",
 	"scripts": {
@@ -37,6 +37,6 @@
 		"vitest": "~5.1.1"
 	},
 	"dependencies": {
-		"@anthropic-ai/sdk": "~1.23.0"
+		"@anthropic-ai/sdk": "~1.25.0"
 	}
 }
